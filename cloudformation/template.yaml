@@ -1,0 +1,260 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private OpenSearch Dashboards with IAM Identity Center and an HTTPS NGINX proxy
+Parameters:
+  Vpc:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet::Id
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet::Id
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet::Id
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet::Id
+  PublicZone:
+    Type: AWS::Route53::HostedZone::Id
+  PrivateZone:
+    Type: AWS::Route53::HostedZone::Id
+  Hostname:
+    Type: String
+    MaxLength: 253
+    AllowedPattern: '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
+  CertificateArn:
+    Type: String
+    Description: Issued ACM certificate for Hostname in this Region
+  ViewerCidr:
+    Type: String
+    Description: Approved viewer network, for example 203.0.113.42/32
+    AllowedPattern: '([0-9]{1,3}\.){3}[0-9]{1,3}/([1-9]|[12][0-9]|3[0-2])'
+  AdminRoleArn:
+    Type: String
+    AllowedPattern: 'arn:aws:iam::[0-9]{12}:role/.+'
+  AdminSecurityGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Existing security group of the private administration host
+  DomainName:
+    Type: String
+    AllowedPattern: '[a-z][a-z0-9-]{2,27}'
+  ProxyImage:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+Rules:
+  SubnetLayout:
+    Assertions:
+      - Assert: !EachMemberIn [!ValueOfAll ['AWS::EC2::Subnet::Id', VpcId], [!Ref Vpc]]
+        AssertDescription: All four subnets must belong to the selected VPC
+      - Assert: !Not [!Equals [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+        AssertDescription: Use two distinct public subnets
+      - Assert: !Not [!Equals [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+        AssertDescription: Use two distinct private subnets
+      - Assert: !Not [!Or [!Equals [!Ref PublicSubnetA, !Ref PrivateSubnetA], !Equals [!Ref PublicSubnetA, !Ref PrivateSubnetB], !Equals [!Ref PublicSubnetB, !Ref PrivateSubnetA], !Equals [!Ref PublicSubnetB, !Ref PrivateSubnetB]]]
+        AssertDescription: Keep private subnets separate from public subnets
+  SeparateZones:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref PublicZone, !Ref PrivateZone]]
+        AssertDescription: Supply distinct public and private hosted zones
+Resources:
+  LoadBalancerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS from approved viewers
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref ViewerCidr
+  ProxyGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS from the ALB
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !GetAtt LoadBalancerGroup.GroupId
+  DomainGroup:
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS from proxies and the private administration host
+      VpcId: !Ref Vpc
+  ProxyToDomain:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt DomainGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !GetAtt ProxyGroup.GroupId
+  AdminToDomain:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt DomainGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref AdminSecurityGroup
+  Domain:
+    Type: AWS::OpenSearchService::Domain
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      DomainName: !Ref DomainName
+      EngineVersion: OpenSearch_2.19
+      VPCOptions:
+        SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+        SecurityGroupIds: [!GetAtt DomainGroup.GroupId]
+      ClusterConfig:
+        InstanceType: t3.small.search
+        InstanceCount: 2
+        ZoneAwarenessEnabled: true
+        ZoneAwarenessConfig:
+          AvailabilityZoneCount: 2
+      EBSOptions:
+        EBSEnabled: true
+        VolumeType: gp3
+        VolumeSize: 10
+      EncryptionAtRestOptions:
+        Enabled: true
+      NodeToNodeEncryptionOptions:
+        Enabled: true
+      DomainEndpointOptions:
+        EnforceHTTPS: true
+        TLSSecurityPolicy: Policy-Min-TLS-1-2-2019-07
+        CustomEndpointEnabled: true
+        CustomEndpoint: !Ref Hostname
+        CustomEndpointCertificateArn: !Ref CertificateArn
+      AdvancedSecurityOptions:
+        Enabled: true
+        InternalUserDatabaseEnabled: false
+        MasterUserOptions:
+          MasterUserARN: !Ref AdminRoleArn
+        SAMLOptions:
+          Enabled: true
+          RolesKey: Role
+          SessionTimeoutMinutes: 60
+          Idp:
+            EntityId: __ENTITY_ID__
+            MetadataContent: __IDP_XML__
+      # Browser SAML requests are unsigned. VPC groups and FGAC enforce access.
+      AccessPolicies:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: '*'
+            Action: es:ESHttp*
+            Resource: !Sub 'arn:${AWS::Partition}:es:${AWS::Region}:${AWS::AccountId}:domain/${DomainName}/*'
+  PrivateRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref PrivateZone
+      Name: !Ref Hostname
+      Type: CNAME
+      TTL: '60'
+      ResourceRecords: [!GetAtt Domain.DomainEndpoint]
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+      Type: application
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+      SecurityGroups: [!GetAtt LoadBalancerGroup.GroupId]
+  Targets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTPS
+      Port: 443
+      HealthCheckProtocol: HTTPS
+      HealthCheckPath: /health
+      HealthyThresholdCount: 2
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTPS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref Targets
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ProxyImage
+        InstanceType: t3.micro
+        MetadataOptions:
+          HttpTokens: required
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: false
+            Groups: [!GetAtt ProxyGroup.GroupId]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            dnf install -y aws-cfn-bootstrap
+            trap '/opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource Proxies --region ${AWS::Region}' EXIT
+            dnf install -y nginx openssl ca-certificates
+            install -d -m 0755 /etc/pki/nginx
+            openssl req -x509 -nodes -days 365 -newkey rsa:2048 -subj /CN=dashboard-proxy \
+              -keyout /etc/pki/nginx/dashboard.key -out /etc/pki/nginx/dashboard.crt
+            chmod 600 /etc/pki/nginx/dashboard.key
+            cat >/etc/nginx/conf.d/dashboards.conf <<'NGINX'
+            __NGINX__
+            NGINX
+            nginx -t
+            systemctl enable --now nginx
+            curl -kfsS https://127.0.0.1/health
+  Proxies:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [PrivateRecord, Listener, ProxyToDomain]
+    CreationPolicy:
+      ResourceSignal:
+        Count: 2
+        Timeout: PT15M
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT15M
+        WaitOnResourceSignals: true
+    Properties:
+      MinSize: '2'
+      MaxSize: '3'
+      DesiredCapacity: '2'
+      VPCZoneIdentifier: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 600
+      TargetGroupARNs: [!Ref Targets]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+  PublicRecord:
+    Type: AWS::Route53::RecordSet
+    DependsOn: Proxies
+    Properties:
+      HostedZoneId: !Ref PublicZone
+      Name: !Ref Hostname
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt LoadBalancer.DNSName
+        HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID
+Outputs:
+  DashboardsUrl:
+    Value: !Sub 'https://${Hostname}/_dashboards/'
+  Audience:
+    Value: !Sub 'https://${Hostname}'
+  SpInitiatedAcs:
+    Value: !Sub 'https://${Hostname}/_dashboards/_opendistro/_security/saml/acs'
+  IdpInitiatedAcs:
+    Value: !Sub 'https://${Hostname}/_dashboards/_opendistro/_security/saml/acs/idpinitiated'
+  PrivateAdminEndpoint:
+    Value: !Sub 'https://${Domain.DomainEndpoint}'
