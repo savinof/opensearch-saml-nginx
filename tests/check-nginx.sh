@@ -13,7 +13,7 @@ cleanup() {
 trap cleanup EXIT
 mkdir "$tmp/logs"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
-  -addext subjectAltName=IP:127.0.0.1 -keyout "$tmp/test.key" -out "$tmp/test.crt" 2>/dev/null
+  -addext subjectAltName=IP:127.0.0.1,DNS:opensearch.example.com -keyout "$tmp/test.key" -out "$tmp/test.crt" 2>/dev/null
 cat >"$tmp/nginx.conf" <<'CONF'
 daemon off;
 pid nginx.pid;
@@ -26,6 +26,16 @@ http {
     fastcgi_temp_path fastcgi;
     uwsgi_temp_path uwsgi;
     scgi_temp_path scgi;
+    # Match the configured proxy name locally without requiring VPC DNS.
+    upstream opensearch.example.com {
+        server 127.0.0.1:18444;
+    }
+    server {
+        listen 127.0.0.1:18444 ssl;
+        ssl_certificate test.crt;
+        ssl_certificate_key test.key;
+        return 200 "$request_method $host $ssl_server_name $request_uri";
+    }
     include dashboards.conf;
 }
 CONF
@@ -47,4 +57,7 @@ for path in / /_dashboards; do
   [[ $(request -o /dev/null -w '%{http_code} %{redirect_url}' "$base$path") == '302 https://opensearch.example.com/_dashboards/' ]]
 done
 [[ $(request -o /dev/null -w '%{http_code}' "$base/_cluster/health") == 404 ]]
-echo "Health, redirects and path restrictions passed"
+acs='/_dashboards/_opendistro/_security/saml/acs?test=a%2Fb&flow=sp'
+response=$(request -f --data 'SAMLResponse=fixture' "$base$acs")
+[[ "$response" == "POST opensearch.example.com opensearch.example.com $acs" ]]
+echo "Health, redirects, restricted paths and upstream HTTPS forwarding passed"
