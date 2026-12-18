@@ -1,5 +1,5 @@
 <svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="1160" height="880" viewBox="0 0 1160 880">
-  <title>OpenSearch Dashboards with Amazon Cognito</title>
+  <title>OpenSearch Dashboards with IAM Identity Center and NGINX</title>
   <rect x="0" y="0" width="1160" height="880" rx="0" fill="#FFFFFF" stroke="none" />
   <text font-family="Arial, sans-serif" font-size="28" font-weight="700" text-anchor="start" x="28" y="45.52" fill="#182E48">SAML access to OpenSearch Dashboards</text>
   <text font-family="Arial, sans-serif" font-size="18" font-weight="400" text-anchor="start" x="28" y="76.12" fill="#425C74">IAM Identity Center authenticates viewers. OpenSearch enforces index and tenant access.</text>
