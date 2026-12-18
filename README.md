@@ -2,7 +2,36 @@
 
 Give assigned users browser access to Amazon OpenSearch Dashboards in a VPC. An internet-facing Application Load Balancer (ALB) forwards HTTPS to a private EC2 instance running NGINX. OpenSearch validates SAML assertions from IAM Identity Center and enforces index and tenant permissions. NGINX forwards the SAML exchange and limits the exposed paths.
 
-![OpenSearch SAML architecture](images/diagram.png)
+![Browser access through a public ALB and private NGINX to OpenSearch](doc/architecture.svg)
+
+**1** Public DNS routes viewers to the ALB. **2** The ALB forwards encrypted traffic to the proxy. **3** The proxy resolves the same hostname privately and verifies the OpenSearch certificate. [Download the editable draw.io diagram](doc/architecture.drawio) · [Artwork and editing notes](doc/diagram-notes.md)
+
+### Browser sign-in from Dashboards
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant P as ALB and NGINX
+    participant D as OpenSearch Dashboards
+    participant I as IAM Identity Center
+    B->>P: GET /_dashboards/
+    P->>D: Forward request over HTTPS
+    D-->>P: SAML authentication redirect
+    P-->>B: Redirect to identity provider
+    B->>I: Authenticate or reuse an existing session
+    I-->>B: Form with signed SAML response
+    B->>P: POST to the custom hostname ACS
+    P->>D: Forward SAML response
+    D->>D: Validate assertion and map backend roles
+    D-->>P: Session cookie and redirect
+    P-->>B: Return session and redirect
+    B->>P: Request dashboard with session cookie
+    P->>D: Forward authenticated request
+    D-->>P: Content allowed by mapped roles
+    P-->>B: Dashboard
+```
+
+The browser carries the assertion to the assertion consumer service (ACS). IAM Identity Center does not need a connection into the VPC.
 
 ## Before you start
 
