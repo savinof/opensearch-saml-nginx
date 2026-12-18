@@ -1,201 +1,106 @@
-# Securing OpenSearch: A Guide to SAML Authentication with IAM Identity Center via Nginx Proxy
+# OpenSearch Dashboards with IAM Identity Center and NGINX
 
-## Introduction
+Give assigned users browser access to Amazon OpenSearch Dashboards in a VPC. An internet-facing Application Load Balancer (ALB) forwards HTTPS to a private EC2 instance running NGINX. OpenSearch validates SAML assertions from IAM Identity Center and enforces index and tenant permissions. NGINX forwards the SAML exchange and limits the exposed paths.
 
+![OpenSearch SAML architecture](images/diagram.png)
 
+## Before you start
 
-There are various ways to enable access to [Amazon OpenSearch Service](https://aws.amazon.com/opensearch-service/) domains running in private VPCs, like VPN connections, bastion hosts, or proxies. In this post, you will implement access through a NGINX reverse proxy, which provides security benefits and avoids complex VPN setup. 
+- Choose a public hostname such as `opensearch.example.com`. Replace every occurrence in the [NGINX configuration](nginx/dashboards.conf) and commands. This guide targets Amazon Linux 2023 and the `/_dashboards/` path.
+- Use a public Route 53 hosted zone and an issued ACM certificate covering the hostname in the same AWS Region as the ALB and OpenSearch.
+- Prepare two public subnets in different Availability Zones, private subnets, VPC DNS support and DNS hostnames. Provide outbound package access for the proxy and a management path such as Session Manager.
+- Configure IAM Identity Center and retain a separate IAM administrator role with private access to the domain. The example creates billable resources and uses one proxy instance. For availability, run proxies in multiple zones.
 
-You will also configure SAML-based single sign-on for OpenSearch using [IAM Identity Center](https://aws.amazon.com/iam/identity-center/) as the identity provider. SAML allows central management of identities and access controls across services. It enables secure user authentication through the browser without the OpenSearch service directly handling credentials. 
+## 1. Create the identity provider application
 
-Nginx will be deployed as the reverse proxy, sitting in front of OpenSearch Dashboards and handling the SAML authentication flow. This removes the need for each user to have VPC access through VPN. The proxy also provides an additional security layer, and can be scaled horizontally as needed. 
+In IAM Identity Center, add a customer-managed SAML 2.0 application. Download the IdP metadata XML. If the console requires an audience and ACS URL, enter temporary values and leave the application unassigned until step 3.
 
-Following this guide, you will be able to set up OpenSearch with centralized access controls, secured sign-on via SAML identity federation, and a scalable Nginx gateway for managing access. The result is an end-to-end solution for compliant and controlled access to OpenSearch dashboards and data.
+![Creating a customer-managed application](images/saml-application.png)
+![Downloading IdP metadata](images/sso-metadata.png)
 
-![alt text](images/diagram.png)
+## 2. Configure OpenSearch and network boundaries
 
-## Prerequisites
+Create a VPC domain with a custom endpoint matching the chosen hostname and ACM certificate. Enable HTTPS, encryption at rest, node-to-node encryption and fine-grained access control. Use the separate administrator role for the IAM master user. Choose a domain access policy compatible with browser SAML requests, such as **Only use fine-grained access control**. Restrict connectivity through these security groups.
 
-Before getting started, you'll need:
+| Destination | Allow inbound TCP 443 from |
+| --- | --- |
+| Public ALB | Approved viewer networks |
+| Private EC2 proxy | ALB security group |
+| OpenSearch domain | Proxy security group and any separately approved administration path |
 
-* A registered public domain that is configured in Route 53 as a public hosted zone. This allows Amazon's DNS servers to direct traffic for your domain.
-* An SSL/TLS certificate created in [AWS Certificate Manager](https://aws.amazon.com/certificate-manager/) (ACM) and validated with DNS. Be sure to request a certificate that includes the subdomain you plan to use for OpenSearch (e.g. [opensearch.example.com](http://opensearch.example.com/)). This allows HTTPS traffic to be terminated at the load balancer.
-* The ACM certificate must be issued in the same AWS region you will deploy OpenSearch to.
-* Proper permissions to create AWS resources like load balancers, security groups, IAM roles, etc. required for the OpenSearch domain. 
+Enable SAML in OpenSearch, import the IdP XML and set **Roles key** to `Role`. If configuring a SAML master user or backend role, reserve it for a dedicated administrator or admin group ID. Never use the viewer group for this setting.
 
-## Creating a SAML application in IAM Identity Center
+![OpenSearch custom endpoint](images/custom-endpoint.png)
 
-To set up a SAML application in IAM Identity Center: 
+## 3. Complete SAML trust and authorize viewers
 
-1. In the IAM Identity Center console, go to the Applications page and select the "Customer Managed" tab and click Add application.
+Open **Security → View SAML details** on the domain. Use the values for the custom hostname. Copy the full strings exactly, including paths and any trailing slash.
 
-![alt text](images/saml-application.png)
+| IAM Identity Center field | Value |
+| --- | --- |
+| Application SAML audience | OpenSearch **SP entity ID** |
+| Application ACS URL | OpenSearch **SSO URL (service provider initiated)** for users starting at Dashboards |
+| Subject | `${user:email}` with format `unspecified` |
+| Role | `${user:groups}` with format `unspecified` |
 
-1. Select "I have an application I want to setup" and choose "SAML 2.0" as the application type.
-2. Give the application a name and description.
-3. Download the SAML metadata file. This will be uploaded to OpenSearch later.
+For access starting at the IAM Identity Center portal, use the **IdP initiated** SSO URL instead. The application screenshot shows this variant. The IdP entity ID identifies IAM Identity Center and belongs in the provider metadata.
 
-![alt text](images/sso-metadata.png)
+![OpenSearch SSO URLs](images/os-saml.png)
+![IdP-initiated ACS and application audience](images/app-metadata.png)
+![Subject and group mappings](images/attribute-mappings.png)
 
-1. Enter a placeholder URL for the SAML Audience and ACS fields for now. This will create an incomplete application.
-2. Finish configuring the SAML application after deploying OpenSearch. At that point, provide the actual OpenSearch domain endpoint for the audience and ACS fields. 
+Assign the intended group to the application. Using administrative access, map its **group ID** as a backend role in OpenSearch Security to the Dashboards access role for your version and a limited role for the required indices and tenant. Check existing mappings before editing. Assignment alone does not grant data access.
 
+## 4. Configure private DNS before publishing the hostname
 
-The key steps are downloading the IAM Identity Center metadata file, creating the incomplete SAML app, and finalizing the setup after deploying OpenSearch. This allows SSO integration between IAM Identity Center and OpenSearch Dashboards.
+Associate a private Route 53 hosted zone for the parent domain with the proxy VPC. Create a CNAME for `opensearch.example.com` pointing to the generated VPC domain hostname without a scheme or path. Reuse an existing zone when possible. A private zone shadows public records beneath it, so account for other hostnames before creating one.
 
+![Private hosted zone](images/private-hosted-zone.png)
+![Generated OpenSearch domain endpoint](images/os-endpoint.png)
 
-## Setting Up Amazon OpenSearch Service
+On the proxy, verify that the custom name resolves to the private domain addresses. Resolving to the public ALB would create a forwarding loop.
 
-When creating the OpenSearch domain, here are the key configurations: 
-
-1. Endpoint
-    1. Enable Custom Endpoint
-    2. Provide a custom hostname, like `opensearch.example.com`
-    3. Select an AWS Certificate from ACM
-    4. Use the certificate created earlier that includes the custom name
-2. Networking
-    1. VPC Access
-    2. Select the VPC
-    3. Specify a security group allowing access from the proxy
-3. Security
-    1. Enable Fine-Grained Access Control
-    2. Provide ARN of a master user that can manage access policies
-    3. Enable SAML Authentication
-    4. Import the IAM Identity Center SAML metadata file downloaded earlier
-    5. Specify either a SAML master username or backend role:
-        1. SAML master username can be the IAM Identity Center user's email
-        2. SAML master backend role is the IAM Identity Center group ID 
-    6. Additional Settings
-        1. Set `Roles key` value to `Role`
-    7. Access Policy: Only use fine-grained access control 
-
-
-The key steps are enabling a custom endpoint with ACM certificate, restricting network access via VPC/security groups, turning on fine-grained access control, and integrating SAML authentication with IAM Identity Center.
-
-![alt text](images/custom-endpoint.png)
-
-## Finalizing the SAML Application Configuration in IAM Identity Center
-
-1. In the OpenSearch console, go to the Security tab and click "View SAML Details". 
-
-
-![alt text](images/os-saml.png)
-
-1. Copy the **SSO URL** and paste it into the **ACS URL** field in the IAM Identity Center SAML application.
-2. Copy the **IDP Entity ID** and paste it into the **SAML Audience** field in the IAM Identity Center SAML application.
-3. Click Submit to save the changes.
-
-![alt text](images/app-metadata.png)
-![alt text](images/saml-applicatio-attribute-mappings.png)
-
-1. Edit the Attribute Mappings:
-    1. Map the **Subject** to `${user:email}` with format **unspecified**
-    2. Add a new attribute: - Name: **Role** - Map to: `${user:groups}` with format **unspecified**. This role will be used by the access policies in OpenSearch. 
-
-
-![alt text](images/attribute-mappings.png)
-
-The key steps are copying the SSO and entity ID from OpenSearch into the ACS and audience fields in IAM Identity Center to complete the SAML configuration. The attribute mappings allow passing the user's email and groups for authorization.
-
-
-## Configuring Nginx as a Reverse Proxy for OpenSearch
-
-To enable SAML authentication for OpenSearch through Nginx, you first need to set up Nginx as a reverse proxy. Follow these steps:
-
-1. Launch an EC2 instance in the same VPC as the OpenSearch cluster. Use a public subnet if you want direct internet access, or a private subnet with a NAT Gateway if the Nginx server should only be reachable from within the VPC.
-2. Install Nginx on the EC2 instance using yum: 
-
-```
-sudo yum install nginx -y
+```bash
+getent ahostsv4 opensearch.example.com
+openssl s_client -connect opensearch.example.com:443 -servername opensearch.example.com \
+  -verify_hostname opensearch.example.com -verify_return_error </dev/null
 ```
 
-1. Obtain an SSL/TLS certificate from a trusted certificate authority. For testing purposes, you can generate a self-signed cert:
+## 5. Install the reverse proxy
 
-```
-sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 -keyout /etc/pki/nginx/cert.key -out /etc/pki/nginx/cert.crt 
-```
+Use a fresh private EC2 instance. Run from the repository root with the hostname changed in the configuration. The example generates a self-signed target certificate for the ALB-to-proxy hop. ALB encrypts this hop without validating the target certificate. Manage certificate renewal and keep the key private.
 
-1. Add an Nginx server block configuration:
-
-```
-server {
-    listen       443 ssl;
-    listen       [::]:443;
-    server_name  localhost;
-    root         /usr/share/nginx/html;
-    
-    ssl_certificate           /etc/pki/nginx/cert.crt;
-    ssl_certificate_key       /etc/pki/nginx/cert.key;
-    ssl_session_cache  builtin:1000  shared:SSL:10m;
-    ssl_protocols  TLSv1 TLSv1.1 TLSv1.2;
-    ssl_ciphers HIGH:!aNULL:!eNULL:!EXPORT:!CAMELLIA:!DES:!MD5:!PSK:!RC4;
-    ssl_prefer_server_ciphers on;
-
-    location / {
-        proxy_pass https://opensearch.example.com ;
-    }
-}
+```bash
+sudo dnf install -y nginx openssl ca-certificates
+sudo install -d -m 0755 /etc/pki/nginx
+sudo openssl req -x509 -nodes -days 365 -newkey rsa:2048 -subj /CN=dashboard-proxy \
+  -keyout /etc/pki/nginx/dashboard.key -out /etc/pki/nginx/dashboard.crt
+sudo chmod 600 /etc/pki/nginx/dashboard.key
+sudo install -m 0644 nginx/dashboards.conf /etc/nginx/conf.d/dashboards.conf
+sudo nginx -t
+sudo systemctl enable --now nginx
+sudo systemctl reload nginx
 ```
 
+The proxy refreshes DNS every minute through the VPC resolver. It sends the custom hostname as Host and SNI and verifies the upstream certificate. Keep the private DNS record in place.
 
+## 6. Publish and test
 
-1. Restart Nginx for the new configuration to take effect:
+1. Register the proxy in an HTTPS target group on port 443. Set the health check to HTTPS `/health` with expected status 200. This checks NGINX availability only.
+2. Create the ALB in the two public subnets. Attach the ACM certificate to an HTTPS listener on 443 with a modern TLS policy and forward to the target group.
+3. Once the target is healthy, create a public Route 53 A alias for the chosen name targeting the ALB. Verify the public and private DNS answers from their respective networks.
+4. For SP-initiated login, visit `https://opensearch.example.com/_dashboards/` in a private window. For IdP-initiated login, launch the assigned portal tile. Confirm the expected tenant and read-only access. Verify an unassigned user cannot access the application.
 
-```
-sudo systemctl restart nginx
-```
+| Symptom | Check |
+| --- | --- |
+| SAML validation error | Compare the audience to the SP entity ID and match ACS to the login flow |
+| Login succeeds but access is denied | Verify the Role attribute, group ID mapping and tenant permissions |
+| Healthy ALB but 502 from Dashboards | Inspect NGINX error logs, VPC DNS, certificate chain and proxy-to-domain connectivity |
 
+## Local checks and cleanup
 
-With this, Nginx will listen on port 443, terminate SSL, and proxy requests to the OpenSearch domain. You can now configure the application load balancer.
+Run `bash tests/check-nginx.sh` with NGINX, Bash, curl and OpenSSL on Linux. GitHub Actions runs the same loopback HTTPS checks on pull requests and pushes to main. Live DNS, upstream TLS and SAML require a sandbox.
 
+After testing, remove the public alias, ALB, target group, proxy and test application. Back up any data you need before deleting a test domain. Remove only dedicated DNS records, zones and networking resources. Check for ongoing charges.
 
-### Configuring Load Balancing for NGINX Reverse Proxy 
-
-To provide secure access to OpenSearch through the reverse proxy, you need to add a load balancer with SSL/TLS termination:
-
-1. Create a target group for NGINX instance in the VPC, specifying port 443 and the HTTPS protocol.
-2. Configure health checks to verify successful responses from the Nginx reverse proxy
-3. Create an internet-facing Application Load Balancer in a public subnet, and configure a listener on port 443 with default SSL/TLS server certificate from ACM.
-4. Add the target group containing the Nginx instance to the load balancer.
-5. Update the security group for the Nginx server to allow TCP 443 ingress from the load balancer. 
-
-
-With this configuration, the load balancer will terminate SSL on port 443 using the ACM certificate and forward encrypted traffic to the Nginx reverse proxy instance over TCP 443.
-
-
-## Configuring Route 53 for OpenSearch Access
-
-Route 53 will be used to route traffic to the OpenSearch domain through the internet-facing load balancer. Follow these steps:
-
-1. Use the existing public hosted zone for your domain (e.g. example.com) in Route 53.
-2. Create an alias record that maps a subdomain (e.g. opensearch.example.com) to the Amazon Resource Name (ARN) of the Application Load Balancer. This will route external traffic for that subdomain to the load balancer.
-
-![alt text](images/private-hosted-zone.png)
-
-To enable the Nginx proxy to resolve the internal OpenSearch endpoint:
-
-1. Create a private hosted zone with the same domain and associate it with the VPC.
-2. Add a CNAME record that maps the OpenSearch subdomain to the full OpenSearch domain endpoint URL without the https:// prefix.
-
-![alt text](images/os-endpoint.png)
-
-With this Route 53 configuration, public traffic will be routed to the load balancer, while Nginx can privately resolve the internal OpenSearch endpoint for forwarding requests.
-
-## Cleaning up
-
-When you have completed this guide, be sure to delete any AWS resources that were created like EC2 instances, load balancers, and OpenSearch domain to avoid ongoing charges.
-
-## Conclusion
-
-In summary, this post provided steps to implement single sign-on and access controls for an OpenSearch domain using IAM Identity Center and an Nginx reverse proxy. 
-
-You set up a SAML application in IAM Identity Center and integrated it with the OpenSearch cluster to enable centralized user authentication. The Nginx proxy was configured to front OpenSearch, handling the SAML login flow and securing access. 
-
-Some additional best practices to consider with this single proxy architecture:
-
-* Configure the Nginx server for high availability to avoid downtime
-* Restrict IAM roles and OpenSearch permissions to minimum required
-* Use security groups and private subnets to limit network exposure
-* Automate proxy config and security checks with CI/CD pipelines
-
-With the identity management, reverse proxy gateways, and the security measures described here, you can deploy OpenSearch in a compliant and controlled manner for sensitive data workloads.
+[AWS SAML configuration](https://docs.aws.amazon.com/opensearch-service/latest/developerguide/saml.html) · [VPC domain DNS guidance](https://docs.aws.amazon.com/opensearch-service/latest/developerguide/vpc.html)
