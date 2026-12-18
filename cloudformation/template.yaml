@@ -3,12 +3,14 @@ Description: Private OpenSearch Dashboards with IAM Identity Center and an HTTPS
 Parameters:
   Vpc:
     Type: AWS::EC2::VPC::Id
-  PublicSubnets:
-    Type: List<AWS::EC2::Subnet::Id>
-    Description: Two public subnets in different Availability Zones
-  PrivateSubnets:
-    Type: List<AWS::EC2::Subnet::Id>
-    Description: Two private subnets in the same two zones with outbound package access
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet::Id
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet::Id
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet::Id
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet::Id
   PublicZone:
     Type: AWS::Route53::HostedZone::Id
   PrivateZone:
@@ -37,6 +39,16 @@ Parameters:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
 Rules:
+  SubnetLayout:
+    Assertions:
+      - Assert: !EachMemberIn [!ValueOfAll ['AWS::EC2::Subnet::Id', VpcId], [!Ref Vpc]]
+        AssertDescription: All four subnets must belong to the selected VPC
+      - Assert: !Not [!Equals [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+        AssertDescription: Use two distinct public subnets
+      - Assert: !Not [!Equals [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+        AssertDescription: Use two distinct private subnets
+      - Assert: !Not [!Or [!Equals [!Ref PublicSubnetA, !Ref PrivateSubnetA], !Equals [!Ref PublicSubnetA, !Ref PrivateSubnetB], !Equals [!Ref PublicSubnetB, !Ref PrivateSubnetA], !Equals [!Ref PublicSubnetB, !Ref PrivateSubnetB]]]
+        AssertDescription: Keep private subnets separate from public subnets
   SeparateZones:
     Assertions:
       - Assert: !Not [!Equals [!Ref PublicZone, !Ref PrivateZone]]
@@ -93,7 +105,7 @@ Resources:
       DomainName: !Ref DomainName
       EngineVersion: OpenSearch_2.19
       VPCOptions:
-        SubnetIds: !Ref PrivateSubnets
+        SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
         SecurityGroupIds: [!GetAtt DomainGroup.GroupId]
       ClusterConfig:
         InstanceType: t3.small.search
@@ -149,7 +161,7 @@ Resources:
     Properties:
       Scheme: internet-facing
       Type: application
-      Subnets: !Ref PublicSubnets
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
       SecurityGroups: [!GetAtt LoadBalancerGroup.GroupId]
   Targets:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
@@ -218,7 +230,7 @@ Resources:
       MinSize: '2'
       MaxSize: '3'
       DesiredCapacity: '2'
-      VPCZoneIdentifier: !Ref PrivateSubnets
+      VPCZoneIdentifier: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
       HealthCheckType: ELB
       HealthCheckGracePeriod: 600
       TargetGroupARNs: [!Ref Targets]

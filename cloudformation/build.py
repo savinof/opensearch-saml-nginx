@@ -10,6 +10,8 @@ MD = '{urn:oasis:names:tc:SAML:2.0:metadata}'
 
 
 def render(xml):
+    if '<!DOCTYPE' in xml or '<!ENTITY' in xml or '\x00' in xml:
+        raise ValueError('Use UTF-8 metadata without a DTD or entity declarations')
     entity = ET.fromstring(xml)
     entity_id = entity.get('entityID', '').strip()
     if (entity.tag != MD + 'EntityDescriptor' or not entity_id

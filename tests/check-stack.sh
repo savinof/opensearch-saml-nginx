@@ -15,6 +15,15 @@ from pathlib import Path
 import subprocess
 import sys
 import yaml
+from cloudformation.build import render
+
+try:
+    render('<!DOCTYPE sample><sample/>')
+except ValueError as exc:
+    assert 'DTD' in str(exc)
+else:
+    raise AssertionError('Unexpected DTD accepted')
+
 
 text = Path(sys.argv[1]).read_text()
 assert all(marker not in text for marker in ('__ENTITY_ID__', '__IDP_XML__', '__NGINX__'))
@@ -27,6 +36,8 @@ script = resources['LaunchTemplate']['Properties']['LaunchTemplateData']['UserDa
 assert len(script.encode()) < 16384
 script = script.replace('${Hostname}', 'opensearch.example.com')
 config = script.split("<<'NGINX'\n")[1].split('\nNGINX\n')[0]
+# YAML block scalars strip the common indent before Bash receives the script.
+assert script.splitlines().count('NGINX') == 1
 assert config == Path('nginx/dashboards.conf').read_text().rstrip()
 subprocess.run(['bash', '-n'], input=script, text=True, check=True)
 PY

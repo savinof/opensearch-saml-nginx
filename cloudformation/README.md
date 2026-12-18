@@ -14,7 +14,7 @@ Use this path instead of manually creating the domain, DNS records, proxies and 
 
 ## Prepare and inspect the change set
 
-Run from the repository root. Set all shell variables below to your own values. SUBNETS variables are comma-separated IDs without spaces. Zone IDs omit the hostedzone prefix. DOMAIN is a new OpenSearch domain name, distinct from the DNS hostname.
+Run from the repository root. Set all shell variables below to your own values. Use four distinct subnet IDs. Pair public and private A in one zone and public and private B in another. Zone IDs omit the hostedzone prefix. DOMAIN is a new OpenSearch domain name, distinct from the DNS hostname.
 
 ```bash
 (
@@ -27,7 +27,8 @@ Run from the repository root. Set all shell variables below to your own values. 
   aws cloudformation deploy --no-execute-changeset \
     --stack-name "${STACK:?}" --template-file "$work/stack.yaml" \
     --parameter-overrides \
-    Vpc="${VPC_ID:?}" PublicSubnets="${PUBLIC_SUBNETS:?}" PrivateSubnets="${PRIVATE_SUBNETS:?}" \
+    Vpc="${VPC_ID:?}" PublicSubnetA="${PUBLIC_A:?}" PublicSubnetB="${PUBLIC_B:?}" \
+    PrivateSubnetA="${PRIVATE_A:?}" PrivateSubnetB="${PRIVATE_B:?}" \
     PublicZone="${PUBLIC_ZONE_ID:?}" PrivateZone="${PRIVATE_ZONE_ID:?}" Hostname="${DASHBOARD_HOST:?}" \
     CertificateArn="${CERT_ARN:?}" ViewerCidr="${VIEWER_CIDR:?}" \
     AdminRoleArn="${ADMIN_ROLE_ARN:?}" AdminSecurityGroup="${ADMIN_SG_ID:?}" DomainName="${DOMAIN:?}"
