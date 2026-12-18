@@ -1,4 +1,4 @@
-name: Validate Nginx
+name: Validate Nginx and CloudFormation
 on:
   pull_request:
   push:
@@ -20,3 +20,16 @@ jobs:
           sudo apt-get install -y nginx
       - name: Check configuration and HTTPS routes
         run: bash tests/check-nginx.sh
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cfn-lint==1.64.0
+      - name: Render and validate CloudFormation and proxy bootstrap
+        run: bash tests/check-stack.sh

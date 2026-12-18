@@ -1,5 +1,7 @@
 # OpenSearch Dashboards with IAM Identity Center and NGINX
 
+**[Deploy with CloudFormation](cloudformation/README.md)** for a new domain and two private proxy instances, or follow the manual steps below. Both paths use the same NGINX configuration.
+
 Give assigned users browser access to Amazon OpenSearch Dashboards in a VPC. An internet-facing Application Load Balancer (ALB) forwards HTTPS to a private EC2 instance running NGINX. OpenSearch validates SAML assertions from IAM Identity Center and enforces index and tenant permissions. NGINX forwards the SAML exchange and limits the exposed paths.
 
 ![Browser access through a public ALB and private NGINX to OpenSearch](doc/architecture.svg)
@@ -38,7 +40,7 @@ The browser carries the assertion to the assertion consumer service (ACS). IAM I
 - Choose a public hostname such as `opensearch.example.com`. Replace every occurrence in the [NGINX configuration](nginx/dashboards.conf) and commands. This guide targets Amazon Linux 2023 and the `/_dashboards/` path.
 - Use a public Route 53 hosted zone and an issued ACM certificate covering the hostname in the same AWS Region as the ALB and OpenSearch.
 - Prepare two public subnets in different Availability Zones, private subnets, VPC DNS support and DNS hostnames. Provide outbound package access for the proxy and a management path such as Session Manager.
-- Configure IAM Identity Center and retain a separate IAM administrator role with private access to the domain. The example creates billable resources and uses one proxy instance. For availability, run proxies in multiple zones.
+- Configure IAM Identity Center and retain a separate IAM administrator role with private access to the domain. The manual example creates billable resources and uses one proxy instance. For availability, run proxies in multiple zones.
 
 ## 1. Create the identity provider application
 
